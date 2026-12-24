@@ -11,7 +11,6 @@ const resolveDigest = async reference => {
     const { token } = await auth.json();
 
     const res = await fetch(`https://ghcr.io/v2/${image}/manifests/${reference}`, {
-        method: 'HEAD',
         headers: {
             Authorization: `Bearer ${token}`,
             Accept: [
@@ -25,7 +24,16 @@ const resolveDigest = async reference => {
     if (res.status === 404) return undefined;
     if (!res.ok) throw new Error(`Registry lookup failed (${res.status})`);
 
-    return res.headers.get('docker-content-digest');
+    const manifest = await res.json();
+
+    return {
+        digest: res.headers.get('docker-content-digest'),
+        deployable: manifest.manifests
+            ? manifest.manifests.some(m => m.platform?.architecture !== 'unknown')
+            : ['application/vnd.oci.image.config.v1+json', 'application/vnd.docker.container.image.v1+json'].includes(
+                  manifest.config?.mediaType
+              )
+    };
 };
 
 const github = async (bot, method, path, body) => {
@@ -74,15 +82,24 @@ module.exports = {
                     return;
                 }
 
-                digest = await resolveDigest(`sha256:${option.value}`);
+                const result = await resolveDigest(`sha256:${option.value}`);
 
-                if (!digest) {
+                if (!result) {
                     await fail(interaction, 'Unknown Image', `No ${image} image has the digest \`${option.value}\`.`);
                     return;
                 }
+
+                if (!result.deployable) {
+                    await fail(interaction, 'Invalid Image', `The digest \`${option.value}\` is not a runnable image.`);
+                    return;
+                }
+
+                digest = result.digest;
             } else {
-                digest = await resolveDigest('latest');
-                if (!digest) throw new Error(`Could not find the latest ${image} image`);
+                const result = await resolveDigest('latest');
+                if (!result) throw new Error(`Could not find the latest ${image} image`);
+                if (!result.deployable) throw new Error(`The latest ${image} image is not a runnable image`);
+                digest = result.digest;
             }
 
             const data = await github(bot, 'GET', `/repos/${repo}/contents/${file}?ref=main`);
