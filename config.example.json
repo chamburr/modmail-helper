@@ -17,5 +17,9 @@
         "admin": "",
         "status": "",
         "staff": []
+    },
+
+    "github": {
+        "token": ""
     }
 }
