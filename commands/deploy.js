@@ -1,11 +1,14 @@
-const image = 'chamburr/modmail-bot';
+const services = ['bot', 'api', 'web'];
 const repo = 'chamburr/elements';
 const file = 'radon/modmail/docker-compose.yml';
-const pattern = /(ghcr\.io\/chamburr\/modmail-bot:latest@)(sha256:[a-f0-9]{64})/g;
 
 const pending = new Map();
 
-const resolveDigest = async reference => {
+const imageOf = service => `chamburr/modmail-${service}`;
+const nameOf = service => `modmail-${service}`;
+const patternOf = service => new RegExp(`(ghcr\\.io/chamburr/modmail-${service}:latest@)(sha256:[a-f0-9]{64})`, 'g');
+
+const resolveDigest = async (image, reference) => {
     const auth = await fetch(`https://ghcr.io/token?scope=repository:${image}:pull`);
     if (!auth.ok) throw new Error(`Registry auth failed (${auth.status})`);
     const { token } = await auth.json();
@@ -70,19 +73,32 @@ const fail = (interaction, title, description) =>
 module.exports = {
     run: async (bot, interaction) => {
         const option = interaction.data.options?.find(o => o.name === 'digest');
+        const service = interaction.data.options?.find(o => o.name === 'service')?.value ?? 'all';
+        const targets = service === 'all' ? services : [service];
 
         await interaction.defer(64);
 
         try {
-            let digest;
+            if (!targets.every(t => services.includes(t))) {
+                await fail(interaction, 'Invalid Service', `The service must be one of ${services.join(', ')}.`);
+                return;
+            }
+
+            const digests = {};
 
             if (option) {
+                if (targets.length !== 1) {
+                    await fail(interaction, 'Missing Service', 'Choose a single service to deploy a specific digest.');
+                    return;
+                }
+
                 if (!/^[a-f0-9]{64}$/.test(option.value)) {
                     await fail(interaction, 'Invalid Digest', 'The digest must be 64 lowercase hex characters.');
                     return;
                 }
 
-                const result = await resolveDigest(`sha256:${option.value}`);
+                const image = imageOf(targets[0]);
+                const result = await resolveDigest(image, `sha256:${option.value}`);
 
                 if (!result) {
                     await fail(interaction, 'Unknown Image', `No ${image} image has the digest \`${option.value}\`.`);
@@ -94,34 +110,48 @@ module.exports = {
                     return;
                 }
 
-                digest = result.digest;
+                digests[targets[0]] = result.digest;
             } else {
-                const result = await resolveDigest('latest');
-                if (!result) throw new Error(`Could not find the latest ${image} image`);
-                if (!result.deployable) throw new Error(`The latest ${image} image is not a runnable image`);
-                digest = result.digest;
+                const results = await Promise.all(targets.map(t => resolveDigest(imageOf(t), 'latest')));
+
+                targets.forEach((target, i) => {
+                    const image = imageOf(target);
+                    if (!results[i]) throw new Error(`Could not find the latest ${image} image`);
+                    if (!results[i].deployable) throw new Error(`The latest ${image} image is not a runnable image`);
+                    digests[target] = results[i].digest;
+                });
             }
 
             const data = await github(bot, 'GET', `/repos/${repo}/contents/${file}?ref=main`);
             const content = Buffer.from(data.content, 'base64').toString('utf8');
-            const matches = [...content.matchAll(pattern)];
 
-            if (matches.length !== 1) {
-                throw new Error(`Expected one modmail-bot image in ${file}, found ${matches.length}`);
+            const changes = [];
+            const unchanged = [];
+
+            for (const target of targets) {
+                const matches = [...content.matchAll(patternOf(target))];
+
+                if (matches.length !== 1) {
+                    throw new Error(`Expected one ${nameOf(target)} image in ${file}, found ${matches.length}`);
+                }
+
+                const current = matches[0][2];
+
+                if (current === digests[target]) unchanged.push(target);
+                else changes.push({ service: target, current, digest: digests[target] });
             }
 
-            const current = matches[0][2];
-
-            if (current === digest) {
-                await interaction.editOriginalMessage({ content: `modmail-bot is already on \`${short(digest)}\`.` });
+            if (changes.length === 0) {
+                await interaction.editOriginalMessage({
+                    content: unchanged.map(t => `${nameOf(t)} is already on \`${short(digests[t])}\`.`).join('\n')
+                });
                 return;
             }
 
             pending.set(interaction.id, {
                 user: interaction.member.id,
                 interaction,
-                digest,
-                current,
+                changes,
                 content,
                 sha: data.sha,
                 timeout: setTimeout(() => {
@@ -132,11 +162,20 @@ module.exports = {
                 }, 60000)
             });
 
+            const names = changes.map(c => nameOf(c.service)).join(', ');
+            const lines = changes.map(
+                c => `**${nameOf(c.service)}**\n**Current:** \`${c.current}\`\n**New:** \`${c.digest}\``
+            );
+
+            if (unchanged.length > 0) {
+                lines.push(`Already up to date: ${unchanged.map(nameOf).join(', ')}`);
+            }
+
             await interaction.editOriginalMessage({
                 embeds: [
                     {
-                        title: 'Deploy modmail-bot?',
-                        description: `**Current:** \`${current}\`\n**New:** \`${digest}\``,
+                        title: `Deploy ${names}?`,
+                        description: lines.join('\n\n'),
                         color: 0xffd700
                     }
                 ],
@@ -201,15 +240,25 @@ module.exports = {
         await interaction.editOriginalMessage({ content: 'Pushing...', embeds: [], components: [] });
 
         try {
+            const content = deploy.changes.reduce(
+                (text, c) => text.replace(patternOf(c.service), `$1${c.digest}`),
+                deploy.content
+            );
+            const summary = deploy.changes.map(c => `${nameOf(c.service)} to ${short(c.digest)}`).join(', ');
+
             const result = await github(bot, 'PUT', `/repos/${repo}/contents/${file}`, {
-                message: `build(docker): update modmail-bot to ${short(deploy.digest)}`,
-                content: Buffer.from(deploy.content.replace(pattern, `$1${deploy.digest}`)).toString('base64'),
+                message: `build(docker): update ${summary}`,
+                content: Buffer.from(content).toString('base64'),
                 sha: deploy.sha,
                 branch: 'main'
             });
 
+            const moves = deploy.changes
+                .map(c => `${nameOf(c.service)} \`${short(c.current)}\` → \`${short(c.digest)}\``)
+                .join(', ');
+
             await interaction.editOriginalMessage({
-                content: `Pushed [\`${result.commit.sha.slice(0, 7)}\`](<${result.commit.html_url}>), modmail-bot \`${short(deploy.current)}\` → \`${short(deploy.digest)}\`.`
+                content: `Pushed [\`${result.commit.sha.slice(0, 7)}\`](<${result.commit.html_url}>), ${moves}.`
             });
         } catch (err) {
             console.error(err);
@@ -224,9 +273,26 @@ module.exports = {
     },
     definition: {
         name: 'deploy',
-        description: 'Deploy a modmail-bot image',
+        description: 'Deploy the modmail bot, api and web images',
         permission: 'admin',
-        options: [{ type: 3, name: 'digest', description: 'Image digest, defaults to latest', required: false }],
+        options: [
+            {
+                type: 3,
+                name: 'service',
+                description: 'Service to deploy, defaults to all',
+                required: false,
+                choices: [
+                    { name: 'all', value: 'all' },
+                    ...services.map(s => ({ name: s, value: s }))
+                ]
+            },
+            {
+                type: 3,
+                name: 'digest',
+                description: 'Image digest, requires a service, defaults to latest',
+                required: false
+            }
+        ],
         default_member_permissions: '32'
     }
 };
